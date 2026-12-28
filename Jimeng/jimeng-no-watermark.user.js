@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         即梦AI 原图下载（油猴版）
 // @namespace    https://github.com/LatteGuy80/Clean-Download
-// @version      0.3.1
-// @description  仅在即梦AI画布页（/ai-tool/ai-canvas/*）生效：识别不带 _mark 水印模板的原始尺寸干净图（aigc_resize:0:0.image），映射画布图片并注入「下载 PNG」按钮；源图为 JPEG 时在浏览器端无损转存为 PNG
+// @version      0.4.1
+// @description  仅在即梦AI画布页（/ai-tool/ai-canvas/*）生效：识别不带 _mark 水印模板的原始尺寸干净图（aigc_resize:0:0.image），通过画布节点+resourceId 映射并在独立固定浮层注入「下载 PNG」按钮（避开 GPU 混合渲染导致节点 DOM 隐藏/卸载）；源图为 JPEG 时在浏览器端无损转存为 PNG
 // @author       Clean-Download
 // @match        https://jimeng.jianying.com/ai-tool/ai-canvas*
 // @match        https://dreamina.jianying.com/ai-tool/ai-canvas*
@@ -32,7 +32,11 @@
   const PERMISSION_NOTE = '即梦水印规则：仅画布页生效，只下载不带 _mark 模板的干净原图（实测无「AI生成」明水印）。服务端无水印原始尺寸源为 JPEG（3024x1296），脚本会在浏览器端无损转存为 PNG（不二次有损压缩，像素不变）；若后续服务端下发无水印 PNG 签名则直接下载。生成页接口若仅下发 aigc_resize_mark，请点「在画布中编辑」，在画布页面点本脚本的「下载 PNG」。';
 
   const imageEntries = new Map();
+  const resourceUriMap = new Map(); // resourceId -> image.uri，用于把画布节点映射到已捕获的原图条目
   const debugStats = { apiHits: 0, sseHits: 0, entries: 0, downloadable: 0, buttons: 0, imgScanned: 0 };
+  const overlayStateByNode = new Map(); // nodeId -> { id, btn, entry, anchor }
+  let overlayRoot = null;
+  let overlayRaf = null;
   const KEY_URL = /export|download|item_info|get_local_item_list|canvas|watermark|submit|task_result|resource/i;
   const KEY_FIELD = /download|export|watermark|no_watermark|original|origin_url|url_map|lwm/i;
   const urlSamples = [];
@@ -284,8 +288,40 @@
     });
   }
 
+  // 资源列表接口（如 /octo_api/v1/resource/list）返回 { resource_id, image: { uri } }，
+  // 画布节点数据（window.__canvas_data__）只带 resourceId 不带签名 URL，这里建立 resourceId -> uri 映射。
+  function collectResourceRefs(node, depth, seen, budget) {
+    if (!node || typeof node !== 'object' || depth > 12 || seen.has(node) || budget.n <= 0) return;
+    seen.add(node);
+    budget.n -= 1;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length && i < 80; i++) {
+        collectResourceRefs(node[i], depth + 1, seen, budget);
+      }
+      return;
+    }
+    const rid = typeof node.resource_id === 'string' ? node.resource_id
+      : (typeof node.resourceId === 'string' ? node.resourceId : '');
+    if (rid) {
+      const media = node.image;
+      if (media && typeof media === 'object' && typeof media.uri === 'string' && media.uri.length > 4) {
+        resourceUriMap.set(rid, media.uri);
+      }
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const v = node[keys[i]];
+      if (v && typeof v === 'object') {
+        collectResourceRefs(v, depth + 1, seen, budget);
+      } else if (typeof v === 'string' && v.length > 2 && v.length < MAX_TEXT_LEN && (v.trim()[0] === '{' || v.trim()[0] === '[')) {
+        try { collectResourceRefs(JSON.parse(v), depth + 1, seen, budget); } catch (e) {}
+      }
+    }
+  }
+
   function ingestPayload(obj, url) {
     if (!obj || typeof obj !== 'object') return;
+    safe(function () { collectResourceRefs(obj, 0, new Set(), { n: 8000 }); });
     safe(function () { collectFieldSamples(obj, '$', 0, new Set(), { n: 6000 }); });
     safe(function () { scanEntries(obj, '$', 0, new Set(), { n: 20000 }); });
     renderHud();
@@ -574,16 +610,17 @@
       '.jimeng-dl-btn.jimeng-dl-success { background:rgba(16,185,129,0.85); }',
       '.jimeng-dl-btn.jimeng-dl-error { background:rgba(239,68,68,0.82); }',
       '.jimeng-dl-btn svg { flex-shrink:0; }',
+      // 即梦画布 GPU 混合渲染时节点 DOM 会被 visibility:hidden / 卸载；按钮改挂 body 上的固定浮层
+      '.jimeng-dl-btn.jimeng-dl-float {',
+      'position:fixed; left:0; top:0; right:auto; bottom:auto; z-index:2147483647;',
+      'display:inline-flex; visibility:visible !important; pointer-events:auto !important;',
+      'box-shadow:0 2px 8px rgba(0,0,0,0.35);',
+      '}',
     ].join('\n');
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function makeButton(container, label, onClick) {
-    if (container.dataset && container.dataset.jimengCleanInjected) return null;
-    if (container.dataset) container.dataset.jimengCleanInjected = '1';
-    try {
-      if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
-    } catch (e) {}
+  function buildDownloadButton(label, onClick) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'jimeng-dl-btn';
@@ -608,6 +645,22 @@
         btn.innerHTML = DOWNLOAD_ICON + ' ' + label;
       }, 2500);
     });
+    return btn;
+  }
+
+  function makeButton(container, label, onClick) {
+    if (!container || !container.children) return null;
+    // 以容器里「当前是否真的还挂着按钮」为准（不再用 dataset 一次性锁死）：
+    // 页面重绘把按钮删掉后，下一次扫描会重新挂上
+    for (let i = 0; i < container.children.length; i++) {
+      if (container.children[i].classList && container.children[i].classList.contains('jimeng-dl-btn')) {
+        return container.children[i];
+      }
+    }
+    try {
+      if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
+    } catch (e) {}
+    const btn = buildDownloadButton(label, onClick);
     container.appendChild(btn);
     debugStats.buttons += 1;
     renderHud();
@@ -626,7 +679,8 @@
 
   function tryInjectForImg(img) {
     if (!isCanvasPage()) return;
-    if (!img.src || img.src.startsWith('data:') || (img.dataset && img.dataset.jimengInjected)) return;
+    // 不再用 img.dataset 一次性锁死：按钮被页面重绘移除后必须能补挂
+    if (!img.src || img.src.startsWith('data:')) return;
     debugStats.imgScanned += 1;
     if (img.src && (IMAGE_URL_HINT.test(img.src) || (img.naturalWidth || 0) >= 300)) {
       if (imgSamples.length < 12) {
@@ -638,7 +692,10 @@
       }
     }
     const entry = findEntryForImg(img);
-    if (!entry) return;
+    if (!entry || !entry.downloadable) return;
+    // 图片尚未完成布局（宽高为 0）时先不挂，避免误挂到上层大容器
+    const imgRect = img.getBoundingClientRect();
+    if (!imgRect.width || !imgRect.height) return;
     if (img.dataset) img.dataset.jimengInjected = '1';
     let host = img.parentElement;
     for (let i = 0; i < 6 && host && host !== document.body; i++) {
@@ -650,25 +707,309 @@
       host = img.parentElement || img;
       host.style.position = 'relative';
     }
-    if (entry.downloadable) {
-      makeButton(host, '下载 PNG', function () {
-        return downloadFile(entry.downloadUrl, true);
+    makeButton(host, '下载 PNG', function () {
+      return downloadFile(entry.downloadUrl, true);
+    });
+  }
+
+  // ===== 画布节点浮层按钮 =====
+  // 即梦画布采用 GPU 混合渲染：图片实际画在 canvas 上，DOM 节点在未悬停时被隐藏或卸载。
+  // 因此按钮挂在 body 的独立 fixed 浮层，位置每帧跟随节点元素坐标。
+  function ensureOverlayRoot() {
+    if (!document.body) return null;
+    if (overlayRoot && overlayRoot.isConnected) return overlayRoot;
+    overlayRoot = document.getElementById('jimeng-dl-overlay');
+    if (!overlayRoot) {
+      overlayRoot = document.createElement('div');
+      overlayRoot.id = 'jimeng-dl-overlay';
+      overlayRoot.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+      document.body.appendChild(overlayRoot);
+    }
+    return overlayRoot;
+  }
+
+  function getCanvasSnapshotNodeMap() {
+    try {
+      const doc = window.__canvas_data__ && window.__canvas_data__.document;
+      const snap = doc && doc._snapshot;
+      const nodes = snap && snap.nodes;
+      if (!nodes || typeof nodes.length !== 'number') return null;
+      const map = new Map();
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n && n.id) map.set(n.id, n);
+      }
+      return map;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function collectImageNodeElements() {
+    const map = new Map();
+    const els = document.querySelectorAll('.react-flow__node-image[data-id]');
+    els.forEach(function (el) {
+      const id = el.getAttribute('data-id');
+      if (!id) return;
+      let vis = 'visible';
+      try { vis = getComputedStyle(el).visibility; } catch (e) {}
+      const old = map.get(id);
+      // 同一节点可能同时有「可见空占位」和「隐藏原生」两份，优先取可见那份的几何信息
+      if (!old || (old.visibility === 'hidden' && vis !== 'hidden')) {
+        map.set(id, { el: el, visibility: vis });
+      }
+    });
+    return map;
+  }
+
+  function collectImgEntryHints() {
+    const hints = new Map();
+    document.querySelectorAll('.react-flow__node-image[data-id] img').forEach(function (img) {
+      const nodeEl = img.closest ? img.closest('.react-flow__node-image[data-id]') : null;
+      const id = nodeEl && nodeEl.getAttribute('data-id');
+      if (!id) return;
+      const entry = findEntryForImg(img);
+      if (entry && entry.downloadable) hints.set(id, entry);
+    });
+    return hints;
+  }
+
+  function resourceIdsOfNode(node) {
+    const ids = [];
+    const data = node && node.data;
+    if (!data) return ids;
+    function add(v) {
+      if (typeof v === 'string' && v && ids.indexOf(v) < 0) ids.push(v);
+    }
+    add(data.resourceId);
+    add(data.resource_id);
+    if (Array.isArray(data.resourceIds)) data.resourceIds.forEach(add);
+    if (Array.isArray(data.resource_ids)) data.resource_ids.forEach(add);
+    if (Array.isArray(data.resourceBatches)) {
+      data.resourceBatches.forEach(function (b) {
+        if (b && Array.isArray(b.resourceIds)) b.resourceIds.forEach(add);
       });
     }
+    // 不同前端版本字段名/嵌套层级可能不同：在 data 内通用搜索 resourceId/resource_id/resourceIds
+    const seen = new Set();
+    (function walk(o, depth) {
+      if (!o || typeof o !== 'object' || depth > 4 || seen.has(o) || ids.length > 30) return;
+      seen.add(o);
+      if (Array.isArray(o)) {
+        for (let i = 0; i < o.length && i < 20; i++) walk(o[i], depth + 1);
+        return;
+      }
+      Object.keys(o).forEach(function (k) {
+        const v = o[k];
+        if (/^(resource_?id|resource_?ids)$/i.test(k)) {
+          if (typeof v === 'string') add(v);
+          else if (Array.isArray(v)) v.forEach(add);
+        } else if (v && typeof v === 'object') {
+          walk(v, depth + 1);
+        }
+      });
+    })(data, 0);
+    return ids;
+  }
+
+  function overlayEntryForNode(node, nodeId, imgHints) {
+    const rids = resourceIdsOfNode(node);
+    for (let i = 0; i < rids.length; i++) {
+      const uri = resourceUriMap.get(rids[i]);
+      if (!uri) continue;
+      const id = extractId(uri);
+      if (id && imageEntries.has(id)) return imageEntries.get(id);
+    }
+    if (imgHints && imgHints.has(nodeId)) return imgHints.get(nodeId);
+    return null;
+  }
+
+  // 某些环境下资源列表请求可能早于脚本 hook 生效（或来自缓存），主动补一次 resource/list，
+  // 避免 resourceUriMap 为空导致画布节点映射不到原图。
+  let resourceFetchTries = 0;
+  let resourceFetchTimer = null;
+
+  function projectIdFromLocation() {
+    try {
+      const segs = (location.pathname || '').split('/').filter(Boolean);
+      const idx = segs.indexOf('ai-canvas');
+      if (idx >= 0 && segs[idx + 1]) return segs[idx + 1];
+      const qs = new URLSearchParams(location.search || '');
+      return qs.get('projectId') || qs.get('project_id') || qs.get('workspaceId') || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function maybeSelfFetchResourceList() {
+    if (!isCanvasPage()) return;
+    if (resourceUriMap.size > 0 || resourceFetchTries >= 3 || resourceFetchTimer) return;
+    const pid = projectIdFromLocation();
+    if (!pid) return;
+    resourceFetchTimer = setTimeout(function () {
+      resourceFetchTimer = null;
+      resourceFetchTries += 1;
+      if (resourceUriMap.size > 0) return;
+      try {
+        nativeFetch('/octo_api/v1/resource/list', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ project_id: pid }),
+        }).then(function (r) {
+          return r && r.ok ? r.text() : '';
+        }).then(function (text) {
+          if (!text) return;
+          ingestText(text, '/octo_api/v1/resource/list (self)');
+          scheduleScan();
+        }).catch(function () {});
+      } catch (e) {}
+    }, 1200);
+  }
+
+  let lastDiagWarn = 0;
+  let canvasSeenAt = 0;
+
+  function diagSnapshot() {
+    const nodeMap = getCanvasSnapshotNodeMap();
+    const elems = collectImageNodeElements();
+    return {
+      href: location.href,
+      isCanvasPage: isCanvasPage(),
+      hasCanvasData: !!window.__canvas_data__,
+      canvasNodeCount: nodeMap ? nodeMap.size : 0,
+      imageNodeEls: elems.size,
+      resourceUriCount: resourceUriMap.size,
+      entryMapSize: imageEntries.size,
+      overlayButtons: overlayStateByNode.size,
+      stats: Object.assign({}, debugStats),
+    };
+  }
+
+  function maybeWarnDiagnostics() {
+    if (!isCanvasPage()) { canvasSeenAt = 0; return; }
+    if (!canvasSeenAt) canvasSeenAt = Date.now();
+    if (overlayStateByNode.size > 0) return;
+    if (Date.now() - canvasSeenAt < 6000) return;
+    const now = Date.now();
+    if (now - lastDiagWarn < 15000) return;
+    const d = diagSnapshot();
+    // 页面还没出现画布节点时先不提示
+    if (!d.hasCanvasData && !d.imageNodeEls) return;
+    lastDiagWarn = now;
+    console.warn(PREFIX, '画布未生成下载按钮，诊断快照：', d);
+  }
+
+  function positionOverlay(st) {
+    const anchor = st.anchor;
+    if (!anchor || !anchor.isConnected) {
+      st.btn.style.display = 'none';
+      return;
+    }
+    let rect;
+    try { rect = anchor.getBoundingClientRect(); } catch (e) {
+      st.btn.style.display = 'none';
+      return;
+    }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (!rect || rect.width < 40 || rect.height < 40 ||
+        rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) {
+      st.btn.style.display = 'none';
+      return;
+    }
+    st.btn.style.display = 'inline-flex';
+    const bw = st.btn.offsetWidth || 96;
+    const bh = st.btn.offsetHeight || 25;
+    const pad = 10;
+    let left = rect.right - bw - pad;
+    let top = rect.bottom - bh - pad;
+    left = Math.min(Math.max(left, 8), Math.max(8, vw - bw - 8));
+    top = Math.min(Math.max(top, 8), Math.max(8, vh - bh - 8));
+    st.btn.style.left = Math.round(left) + 'px';
+    st.btn.style.top = Math.round(top) + 'px';
+  }
+
+  function ensureOverlayRaf() {
+    if (overlayRaf) return;
+    const tick = function () {
+      overlayRaf = null;
+      if (!overlayStateByNode.size) return;
+      if (!isCanvasPage()) return;
+      const elems = collectImageNodeElements();
+      overlayStateByNode.forEach(function (st, id) {
+        const info = elems.get(id);
+        if (info) st.anchor = info.el;
+        positionOverlay(st);
+      });
+      overlayRaf = requestAnimationFrame(tick);
+    };
+    overlayRaf = requestAnimationFrame(tick);
+  }
+
+  function clearCanvasOverlays() {
+    overlayStateByNode.forEach(function (st) {
+      try { st.btn.remove(); } catch (e) {}
+    });
+    overlayStateByNode.clear();
+    if (overlayRoot) overlayRoot.style.display = 'none';
+    if (overlayRaf) {
+      cancelAnimationFrame(overlayRaf);
+      overlayRaf = null;
+    }
+  }
+
+  function scanCanvasOverlays() {
+    const root = ensureOverlayRoot();
+    if (!root) return;
+    root.style.display = 'block';
+    const nodeMap = getCanvasSnapshotNodeMap();
+    const nodeEls = collectImageNodeElements();
+    const imgHints = collectImgEntryHints();
+    const active = new Set();
+    nodeEls.forEach(function (info, id) {
+      const node = nodeMap ? nodeMap.get(id) : null;
+      const entry = overlayEntryForNode(node, id, imgHints);
+      if (!entry || !entry.downloadable) return;
+      let st = overlayStateByNode.get(id);
+      if (!st) {
+        const state = { id: id, btn: null, entry: entry, anchor: info.el };
+        state.btn = buildDownloadButton('下载 PNG', function () {
+          return downloadFile(state.entry.downloadUrl, true);
+        });
+        state.btn.classList.add('jimeng-dl-float');
+        state.btn.dataset.jimengNodeId = id;
+        root.appendChild(state.btn);
+        overlayStateByNode.set(id, state);
+        st = state;
+      } else {
+        st.entry = entry;
+        st.anchor = info.el;
+        if (!st.btn.isConnected) root.appendChild(st.btn);
+      }
+      positionOverlay(st);
+      active.add(id);
+    });
+    overlayStateByNode.forEach(function (st, id) {
+      if (!active.has(id)) {
+        try { st.btn.remove(); } catch (e) {}
+        overlayStateByNode.delete(id);
+      }
+    });
+    if (overlayStateByNode.size) ensureOverlayRaf();
   }
 
   function cleanupNonCanvas() {
     if (isCanvasPage()) {
       if (hud) hud.style.display = 'block';
       if (samples && samples.dataset.jimengOpen === '1') samples.style.display = 'block';
+      if (overlayRoot) overlayRoot.style.display = 'block';
       return;
     }
     safe(function () {
       document.querySelectorAll('.jimeng-dl-btn').forEach(function (b) { b.remove(); });
-      document.querySelectorAll('[data-jimeng-clean-injected]').forEach(function (el) {
-        if (el.dataset) delete el.dataset.jimengCleanInjected;
-      });
     });
+    safe(clearCanvasOverlays);
     if (hud) hud.style.display = 'none';
     if (samples) samples.style.display = 'none';
   }
@@ -676,10 +1017,17 @@
   function scan() {
     cleanupNonCanvas();
     if (!isCanvasPage()) return;
-    safe(function () {
-      document.querySelectorAll('img').forEach(tryInjectForImg);
-    });
+    safe(maybeSelfFetchResourceList);
+    safe(scanCanvasOverlays);
+    // 旧 DOM 内嵌按钮仅在拿不到画布节点数据时作为兜底；
+    // 混合渲染下节点 DOM 会被隐藏/卸载，不能依赖它常驻。
+    if (!getCanvasSnapshotNodeMap()) {
+      safe(function () {
+        document.querySelectorAll('img').forEach(tryInjectForImg);
+      });
+    }
     renderHud();
+    safe(maybeWarnDiagnostics);
   }
 
   // ===== 诊断条与样本面板：功能代码完整保留，前端默认不显示；排障时把 SHOW_DIAG_HUD 改为 true 即可恢复 =====
@@ -695,7 +1043,7 @@
     const text = 'JimengCleanDL | api:' + debugStats.apiHits +
       ' | 条目:' + debugStats.entries +
       ' | 原图:' + debugStats.downloadable +
-      ' | 按钮:' + debugStats.buttons +
+      ' | 按钮:' + document.querySelectorAll('.jimeng-dl-btn').length +
       ' | 字段:' + (keyFieldSamples.length + fieldSamples.length);
     if (text === lastHudText) return;
     lastHudText = text;
@@ -815,8 +1163,12 @@
   }
 
   window.__jimengDlDebug = function () {
+    const diag = diagSnapshot();
     return {
+      diag: diag,
       stats: Object.assign({}, debugStats),
+      overlayButtons: overlayStateByNode.size,
+      resourceUriCount: resourceUriMap.size,
       entryMapSize: imageEntries.size,
       sampleEntries: (function () {
         const seen = new Set();
@@ -846,5 +1198,5 @@
   } else {
     safe(init);
   }
-  log('脚本已启动 v0.3.1，仅画布页生效，优先取 :0:0.image 原始尺寸干净图并无损转存 PNG');
+  log('脚本已启动 v0.4.1，仅画布页生效，浮层按钮跟随画布节点并无损转存 PNG');
 })();
