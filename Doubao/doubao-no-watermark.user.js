@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆包无水印图片/视频下载（油猴版）
 // @namespace    https://github.com/LatteGuy80/Clean-Download
-// @version      1.0.1
+// @version      1.0.6
 // @description  复刻「豆包下载器」MV3 扩展：从豆包网页端数据流提取 image_ori_raw 无水印原图与 get_play_info 无水印视频，注入下载按钮
 // @author       Clean-Download
 // @match        https://www.doubao.com/*
@@ -17,10 +17,19 @@
   const PLAY_INFO_QUERY = 'aid=497858&device_platform=web&samantha_web=1&use-olympus-account=1&version_code=20800&pkg_type=release_version';
   const MAX_TEXT_LEN = 2 * 1024 * 1024;
   const STATIC_ASSET = /\.(js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|m3u8|mp3|wav|zip)(\?|$)/i;
+  const FEATURE_HINT = /image_ori_raw|image_thumb|rc_gen_image|patch_ops|patch_value|creation_block|downlink_body|_ROUTER_DATA|message_id|video_id|display_list|wanx_text_to_image|no_watermark|samantha\/media/i;
+  const CONVERSATION_URL = /conversation|message|chat|completion|msg|thread|history|create|image|gen|video|downlink|media|task|ai_creation/i;
+  const ICON_URL = /\/rc\/icon\/|\/icon\/|banner|skill\/recommend|config|telemetry|log|report|track/i;
 
   const imageDataMap = new Map();
   const messageToVid = new Map();
-  const debugStats = { apiHits: 0, sseHits: 0, images: 0, videos: 0, buttons: 0, imgScanned: 0 };
+  const debugStats = { apiHits: 0, sseHits: 0, images: 0, videos: 0, buttons: 0, imgScanned: 0, wsFrames: 0 };
+  const urlSamples = [];
+  const fieldSamples = [];
+  const imgSamples = [];
+  const wsSamples = [];
+  const routerDiagnostics = [];
+  const GEN_IMAGE_HINT = /rc_gen_image|cgen_lwm3|image_ori_raw|_invisibleWatermark|no_watermark/i;
 
   const nativeFetch = window.fetch.bind(window);
   const nativeOpen = XMLHttpRequest.prototype.open;
@@ -44,8 +53,62 @@
   function shouldInspectUrl(url) {
     if (!url || typeof url !== 'string') return false;
     if (url.includes('doubao-dl') || url.includes('chrome-extension://')) return false;
-    if (!url.includes('doubao.com') && !url.includes('byteimg.com')) return false;
-    return !STATIC_ASSET.test(url);
+    if (STATIC_ASSET.test(url)) return false;
+    return /^https?:\/\//i.test(url);
+  }
+
+  function recordUrl(url, tag, ct) {
+    if (!url || urlSamples.length >= 80) return;
+    const short = url.length > 200 ? url.slice(0, 200) + '…' : url;
+    const line = '[' + tag + '] ' + short + (ct ? '  (' + ct + ')' : '');
+    if (urlSamples.includes(line)) return;
+    urlSamples.push(line);
+    renderSamples();
+  }
+
+  function isConversationUrl(url) {
+    return CONVERSATION_URL.test(url || '') && !ICON_URL.test(url || '');
+  }
+
+  function recordImgSrc(img) {
+    if (imgSamples.length >= 12 || !img.src || img.src.startsWith('data:')) return;
+    if (!img.src.includes('rc_gen_image')) return;
+    const line = img.src.slice(0, 600);
+    if (imgSamples.includes(line)) return;
+    imgSamples.push(line);
+    renderSamples();
+  }
+
+  function recordFieldLine(line, limit) {
+    if (fieldSamples.length >= (limit || 120)) return;
+    if (fieldSamples.includes(line)) return;
+    fieldSamples.push(line);
+  }
+
+  // 采集所有疑似生成图 URL 的真实字段路径（不限定接口白名单）
+  function collectImageUrlPaths(node, path, depth, seen, budget) {
+    if (fieldSamples.length >= 120 || !node || typeof node !== 'object' || depth > 14 || seen.has(node) || budget.n <= 0) return;
+    seen.add(node);
+    budget.n -= 1;
+    if (Array.isArray(node)) {
+      node.slice(0, 12).forEach(function (v, i) {
+        collectImageUrlPaths(v, path + '[' + i + ']', depth + 1, seen, budget);
+      });
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      const v = node[k];
+      const p = path + '.' + k;
+      if (typeof v === 'string') {
+        if (/^https?:\/\//.test(v) && GEN_IMAGE_HINT.test(v) && !/\/rc\/icon\//.test(v)) {
+          recordFieldLine(p + ' = ' + v.slice(0, 300));
+        } else if (v.length > 2 && v.length < 1000000 && (v.trim()[0] === '{' || v.trim()[0] === '[')) {
+          try { collectImageUrlPaths(JSON.parse(v), p + '~JSON~', depth + 1, seen, budget); } catch (e) {}
+        }
+      } else if (v && typeof v === 'object') {
+        collectImageUrlPaths(v, p, depth + 1, seen, budget);
+      }
+    });
   }
 
   function extractFileKey(url) {
@@ -165,10 +228,44 @@
     return null;
   }
 
+  let routerDiagDone = false;
+  let routerAbsentLogged = false;
+  let lastRouterRef = null;
   function scanRouterData() {
     const router = window._ROUTER_DATA;
-    if (!router || !router.loaderData || !router.loaderData.chat_layout) return;
-    const cells = router.loaderData.chat_layout.trimmedChainRecentConvCells || [];
+    if (!router) {
+      if (!routerAbsentLogged && document.readyState === 'complete') {
+        routerDiagnostics.push('window._ROUTER_DATA 当前不存在');
+        routerAbsentLogged = true;
+        renderSamples();
+      }
+      return;
+    }
+    if (!routerDiagDone) routerDiagnostics.push('window._ROUTER_DATA 可读取');
+    const chatLayout = router.loaderData && router.loaderData.chat_layout;
+    const cells = (chatLayout && chatLayout.trimmedChainRecentConvCells) || [];
+    if (!routerDiagDone) {
+      routerDiagDone = true;
+      routerDiagnostics.push('window._ROUTER_DATA 存在; 顶层键: ' + Object.keys(router).slice(0, 20).join(','));
+      routerDiagnostics.push('loaderData 键: ' + (router.loaderData ? Object.keys(router.loaderData).slice(0, 30).join(',') : '无'));
+      routerDiagnostics.push('chat_layout 键: ' + (chatLayout ? Object.keys(chatLayout).slice(0, 30).join(',') : '无'));
+      routerDiagnostics.push('trimmedChainRecentConvCells 数量: ' + cells.length);
+      const scriptIds = Array.from(document.querySelectorAll('script[id]')).map(function (s) { return s.id; }).slice(0, 30);
+      routerDiagnostics.push('script[id]: ' + scriptIds.join(','));
+      let html = '';
+      try { html = document.documentElement.outerHTML || ''; } catch (e) {}
+      routerDiagnostics.push('HTML 含 image_ori_raw: ' + html.includes('image_ori_raw') +
+        ' | 含 cgen_lwm3: ' + html.includes('cgen_lwm3') +
+        ' | 含 _ROUTER_DATA: ' + html.includes('_ROUTER_DATA') +
+        ' | 长度: ' + html.length);
+      renderSamples();
+    }
+    if (router !== lastRouterRef) {
+      lastRouterRef = router;
+      safe(function () { collectImageUrlPaths(router, '$._ROUTER_DATA', 0, new Set(), { n: 40000 }); });
+      safe(function () { deepScanForImages(router, 0, new Set(), { n: 40000 }); });
+      renderHud();
+    }
     let count = 0;
     for (const cell of cells) {
       const messages = (cell.conversation && cell.conversation.messages) || [];
@@ -179,7 +276,6 @@
           messageToVid.set(mid, vid);
           count += 1;
         }
-        deepScanForImages(msg, 0, new Set(), { n: 20000 });
       }
     }
     if (count) {
@@ -194,7 +290,48 @@
     try { return JSON.parse(m[1].replace(/\\"/g, '"')); } catch (e) { return null; }
   }
 
-  function ingestText(text) {
+  function collectFieldSamples(node, path, depth, seen, budget) {
+    if (fieldSamples.length >= 120 || !node || typeof node !== 'object' || depth > 10 || seen.has(node) || budget.n <= 0) return;
+    seen.add(node);
+    budget.n -= 1;
+    if (Array.isArray(node)) {
+      node.slice(0, 5).forEach(function (v, i) {
+        collectFieldSamples(v, path + '[' + i + ']', depth + 1, seen, budget);
+      });
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      const v = node[k];
+      const p = path + '.' + k;
+      if (typeof v === 'string' && /^https?:\/\//.test(v) && /\.(png|jpe?g|webp)|rc_gen_image|image|video/i.test(v) && !ICON_URL.test(v)) {
+        const line = p + ' = ' + v.slice(0, 170);
+        if (!fieldSamples.includes(line)) fieldSamples.push(line);
+      } else if (typeof v === 'string' && v.length > 2 && v.length < 200000 && (v.trim()[0] === '{' || v.trim()[0] === '[')) {
+        try { collectFieldSamples(JSON.parse(v), p + '~JSON~', depth + 1, seen, budget); } catch (e) {}
+      } else if (v && typeof v === 'object') {
+        collectFieldSamples(v, p, depth + 1, seen, budget);
+      }
+    });
+  }
+
+  function ingestPayload(obj, url) {
+    if (!obj || typeof obj !== 'object') return;
+    safe(function () { collectImageUrlPaths(obj, '$', 0, new Set(), { n: 20000 }); });
+    if (fieldSamples.length < 120 && (!url || isConversationUrl(url))) {
+      safe(function () { collectFieldSamples(obj, '$', 0, new Set(), { n: 3000 }); });
+    }
+    deepScanForImages(obj, 0, new Set(), { n: 20000 });
+    const patchOps = obj.patch_ops || null;
+    const msgs = obj.messages || (obj.downlink_body && obj.downlink_body.pull_singe_chain_downlink_body &&
+      obj.downlink_body.pull_singe_chain_downlink_body.messages) || [];
+    [].concat(patchOps || [], msgs || []).forEach(function (m) {
+      const mid = String((m && m.message_id) || '').trim();
+      const vid = findVidInObject(m, 0, new Set());
+      if (vid && mid && mid !== '0') messageToVid.set(mid, vid);
+    });
+  }
+
+  function ingestText(text, url) {
     if (typeof text !== 'string' || !text || text.length > MAX_TEXT_LEN) return;
     const trimmed = text.trim();
     const candidates = [];
@@ -212,15 +349,7 @@
     for (const candidate of candidates) {
       safe(function () {
         const obj = JSON.parse(candidate);
-        deepScanForImages(obj, 0, new Set(), { n: 20000 });
-        const patchOps = obj.patch_ops || patchOpsFromString(candidate);
-        const msgs = obj.messages || (obj.downlink_body && obj.downlink_body.pull_singe_chain_downlink_body &&
-          obj.downlink_body.pull_singe_chain_downlink_body.messages) || [];
-        [].concat(patchOps || [], msgs || []).forEach(function (m) {
-          const mid = String((m && m.message_id) || '').trim();
-          const vid = findVidInObject(m, 0, new Set());
-          if (vid && mid && mid !== '0') messageToVid.set(mid, vid);
-        });
+        ingestPayload(obj, url);
       });
     }
     renderHud();
@@ -275,15 +404,21 @@
   }
 
   // ===== 网络 hook：只观察，绝不替换页面拿到的 Response =====
-  function observeSseStream(body) {
+  function observeSseStream(body, url) {
     let reader;
     try { reader = body.getReader(); } catch (e) { return; }
     const decoder = new TextDecoder();
     let buffer = '';
+    let record = '';
     function pump() {
       reader.read().then(function (result) {
         if (result.done) return;
-        buffer += decoder.decode(result.value, { stream: true });
+        const chunk = decoder.decode(result.value, { stream: true });
+        if (!record) {
+          record = '1';
+          recordUrl(url, 'SSE');
+        }
+        buffer += chunk;
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
         let dataLines = [];
@@ -291,12 +426,12 @@
           const t = line.trim();
           if (t.startsWith('data:')) dataLines.push(t.slice(5).trim());
           else if (t === '' && dataLines.length) {
-            safe(function () { ingestText(dataLines.join('\n')); });
+            safe(function () { ingestText(dataLines.join('\n'), url); });
             debugStats.sseHits += 1;
             dataLines = [];
           }
         });
-        if (dataLines.length) safe(function () { ingestText(dataLines.join('\n')); });
+        if (dataLines.length) safe(function () { ingestText(dataLines.join('\n'), url); });
         pump();
       }).catch(function () {});
     }
@@ -311,9 +446,14 @@
       if (!response.clone) return;
       const copy = response.clone();
       if (ct.includes('text/event-stream') && copy.body && copy.body.getReader) {
-        observeSseStream(copy.body);
+        debugStats.sseHits += 1;
+        observeSseStream(copy.body, url);
       } else if (copy.text) {
-        copy.text().then(ingestText).catch(function () {});
+        recordUrl(url, 'JSON', ct);
+        copy.text().then(function (text) {
+          if (text.length > MAX_TEXT_LEN) return;
+          ingestText(text, url);
+        }).catch(function () {});
       }
     });
     return response;
@@ -340,23 +480,68 @@
     XMLHttpRequest.prototype.open = wrappedOpen;
 
     const wrappedSend = function (...args) {
+      const xhr = this;
       safe(function () {
-        this.addEventListener('load', function () {
+        xhr.addEventListener('load', function () {
           safe(function () {
-            const url = this.__doubaoCleanUrl || '';
+            const url = xhr.__doubaoCleanUrl || '';
             if (!shouldInspectUrl(url)) return;
-            // responseType 非 ''/'text' 时读 responseText 会抛 InvalidStateError
-            if (this.responseType && this.responseType !== 'text') return;
-            if (!this.responseText) return;
             debugStats.apiHits += 1;
-            ingestText(this.responseText);
+            // responseType='json' 时 response 已是对象；''/'text' 时用 responseText
+            if (xhr.responseType === 'json' && xhr.response && typeof xhr.response === 'object') {
+              recordUrl(url, 'XHR-JSON');
+              ingestPayload(xhr.response, url);
+              renderHud();
+              scheduleScan();
+            } else if (!xhr.responseType || xhr.responseType === 'text') {
+              recordUrl(url, 'XHR');
+              if (!xhr.responseText) return;
+              ingestText(xhr.responseText, url);
+            } else if (xhr.response && typeof xhr.response === 'object') {
+              recordUrl(url, 'XHR-OBJ');
+              ingestPayload(xhr.response, url);
+              renderHud();
+              scheduleScan();
+            }
           });
         });
-      }.bind(this));
+      });
       return nativeSend.apply(this, args);
     };
     wrappedSend.__doubaoCleanHooked = true;
     XMLHttpRequest.prototype.send = wrappedSend;
+  }
+
+  // ===== WebSocket 只观察，不替换行为 =====
+  if (typeof window.WebSocket === 'function' && !window.WebSocket.__doubaoCleanHooked) {
+    const NativeWS = window.WebSocket;
+    const WrappedWS = function (url, protocols) {
+      const ws = protocols === undefined ? new NativeWS(url) : new NativeWS(url, protocols);
+      safe(function () {
+        const wsUrl = String(url || '');
+        if (wsSamples.length < 40) wsSamples.push('[WS] ' + wsUrl.slice(0, 200));
+        ws.addEventListener('message', function (ev) {
+          safe(function () {
+            debugStats.wsFrames += 1;
+            const data = ev && ev.data;
+            if (typeof data === 'string' && data.length < MAX_TEXT_LEN) {
+              ingestText(data, wsUrl);
+            }
+            renderHud();
+          });
+        });
+      });
+      return ws;
+    };
+    WrappedWS.prototype = NativeWS.prototype;
+    try {
+      Object.getOwnPropertyNames(NativeWS).forEach(function (k) {
+        if (!/^[A-Z_]+$/.test(k)) return;
+        WrappedWS[k] = NativeWS[k];
+      });
+    } catch (e) {}
+    WrappedWS.__doubaoCleanHooked = true;
+    window.WebSocket = WrappedWS;
   }
 
   // ===== 下载 =====
@@ -372,15 +557,39 @@
     setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 2000);
   }
 
+  function downloadFilename(url, fallback) {
+    const m = (url || '').match(/\/rc_gen_image\/([^?~]+)/);
+    if (m) {
+      const extMatch = m[1].match(/\.(png|jpe?g|webp|gif)$/i);
+      return 'doubao_' + m[1].replace(/\.(png|jpe?g|webp|gif)$/i, '') + (extMatch ? extMatch[0].toLowerCase() : '.png');
+    }
+    return fallback || ('doubao_' + Date.now() + '.png');
+  }
+
   async function downloadFile(url, filename) {
     if (!url) return false;
+    let isCrossOrigin = false;
+    try { isCrossOrigin = new URL(url, location.origin).origin !== location.origin; } catch (e) {}
+    // 签名图 CDN 返回 ACAO:* 且无 Allow-Credentials，带 Cookie 会触发 CORS 失败
+    const options = {
+      credentials: isCrossOrigin ? 'omit' : 'include',
+      referrerPolicy: 'strict-origin-when-cross-origin',
+    };
+    if (isCrossOrigin) options.mode = 'cors';
     try {
-      const res = await nativeFetch(url, { credentials: 'include', referrerPolicy: 'strict-origin-when-cross-origin' });
+      const res = await nativeFetch(url, options);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       saveBlob(await res.blob(), filename);
       log('已下载:', filename, url);
       return true;
     } catch (e) {
+      if (typeof GM_download === 'function') {
+        try {
+          GM_download({ url: url, name: filename, saveAs: true });
+          log('已通过 GM_download 下载:', filename);
+          return true;
+        } catch (e2) { console.warn(PREFIX, 'GM_download 失败:', e2); }
+      }
       const a = document.createElement('a');
       a.href = url;
       a.download = filename;
@@ -471,7 +680,7 @@
       host.style.position = 'relative';
     }
     makeButton(host, '下载原图', function () {
-      return downloadFile(data.no_watermark_url, 'doubao_clean_' + Date.now() + '.png');
+      return downloadFile(data.no_watermark_url, downloadFilename(data.no_watermark_url, 'doubao_clean_' + Date.now() + '.png'));
     });
   }
 
@@ -510,28 +719,65 @@
 
   function scan() {
     safe(function () {
-      document.querySelectorAll('img').forEach(tryInjectForImg);
+      document.querySelectorAll('img').forEach(function (img) {
+        if (img.src && (img.src.includes('rc_gen_image') || (img.naturalWidth || 0) >= 300)) recordImgSrc(img);
+        tryInjectForImg(img);
+      });
       document.querySelectorAll('[class*="block-video"]').forEach(tryInjectForVideo);
     });
     renderHud();
   }
 
-  // ===== 诊断条：文本缓存，避免自身写入触发 MutationObserver 死循环 =====
+  // ===== 诊断条与样本面板：功能代码完整保留，前端默认不显示；排障时把 SHOW_DIAG_HUD 改为 true 即可恢复 =====
+  // 文本缓存用于避免自身写入触发 MutationObserver 死循环
+  const SHOW_DIAG_HUD = false;
   let hud = null;
+  let samples = null;
   let lastHudText = '';
+  let lastSamplesText = '';
+
   function renderHud() {
     if (!hud) return;
     const text = 'DoubaoCleanDL | api:' + debugStats.apiHits +
       ' | SSE:' + debugStats.sseHits +
       ' | 原图:' + debugStats.images +
       ' | vid:' + messageToVid.size +
-      ' | 按钮:' + debugStats.buttons;
+      ' | 按钮:' + debugStats.buttons +
+      ' | 数据图:' + fieldSamples.length +
+      ' | WS:' + debugStats.wsFrames;
     if (text === lastHudText) return;
     lastHudText = text;
     hud.textContent = text;
   }
 
+  function renderSamples() {
+    if (!samples || samples.style.display === 'none') return;
+    const parts = urlSamples.slice();
+    if (wsSamples.length) {
+      parts.push('--- WebSocket ---');
+      parts.push.apply(parts, wsSamples);
+    }
+    if (routerDiagnostics.length) {
+      parts.push('--- 路由诊断 ---');
+      parts.push.apply(parts, routerDiagnostics);
+    }
+    if (fieldSamples.length) {
+      parts.push('--- 图片字段样本 ---');
+      parts.push.apply(parts, fieldSamples);
+    }
+    if (imgSamples.length) {
+      parts.push('--- 页面大图样本 ---');
+      parts.push.apply(parts, imgSamples);
+    }
+    const text = parts.join('\n');
+    if (text === lastSamplesText) return;
+    lastSamplesText = text;
+    samples.value = text;
+    samples.textContent = text;
+  }
+
   function initHud() {
+    if (!SHOW_DIAG_HUD) return;
     if (hud || !document.body || document.getElementById('doubao-clean-hud')) return;
     hud = document.createElement('div');
     hud.id = 'doubao-clean-hud';
@@ -540,12 +786,26 @@
       'padding:6px 10px', 'border-radius:6px', 'background:rgba(20,20,20,0.78)',
       'color:#fff', 'font:12px/1.4 monospace', 'cursor:pointer', 'pointer-events:auto',
     ].join(';');
-    hud.title = '点击隐藏/显示诊断条';
+    hud.title = '点击展开/收起请求样本';
     hud.addEventListener('click', function () {
-      hud.style.display = hud.style.display === 'none' ? 'block' : 'none';
+      if (!samples) return;
+      samples.style.display = samples.style.display === 'none' ? 'block' : 'none';
+      renderSamples();
     });
     document.body.appendChild(hud);
+
+    samples = document.createElement('textarea');
+    samples.id = 'doubao-clean-samples';
+    samples.readOnly = true;
+    samples.style.cssText = [
+      'position:fixed', 'bottom:44px', 'left:12px', 'width:680px', 'height:220px',
+      'z-index:2147483647', 'padding:8px', 'border:1px solid #444', 'border-radius:6px',
+      'background:rgba(15,15,15,0.92)', 'color:#9fe8ff', 'font:11px/1.4 monospace',
+      'display:none', 'resize:both', 'pointer-events:auto',
+    ].join(';');
+    document.body.appendChild(samples);
     renderHud();
+    renderSamples();
   }
 
   let scanTimer = null;
@@ -559,7 +819,7 @@
 
   function isOurNode(node) {
     if (!node) return false;
-    if (node.id === 'doubao-clean-hud' || node.id === 'doubao-dl-styles') return true;
+    if (node.id === 'doubao-clean-hud' || node.id === 'doubao-clean-samples' || node.id === 'doubao-dl-styles') return true;
     if (node.className && typeof node.className === 'string' && node.className.includes('doubao-dl-btn')) return true;
     return false;
   }
@@ -602,6 +862,11 @@
       imageMapSize: imageDataMap.size,
       vidMapSize: messageToVid.size,
       sampleImages: Array.from(imageDataMap.values()).slice(0, 3),
+      urlSamples: urlSamples.slice(),
+      fieldSamples: fieldSamples.slice(),
+      imgSamples: imgSamples.slice(),
+      wsSamples: wsSamples.slice(),
+      routerDiagnostics: routerDiagnostics.slice(),
       callGetPlayInfo: callGetPlayInfo,
       ingestText: ingestText,
       shouldInspectUrl: shouldInspectUrl,
@@ -613,5 +878,5 @@
   } else {
     safe(init);
   }
-  log('脚本已启动 v1.0.1，等待豆包数据流');
+  log('脚本已启动 v1.0.6，等待豆包数据流');
 })();

@@ -22,6 +22,7 @@
     'quark.cn',
     'alicdn.com',
     'aliyuncs.com',
+    'cdn.qwenlm.ai',
   ];
   const PAYLOAD_MARKERS = [
     '_invisibleWatermark', 'imageList', 'wanx_text_to_image',
@@ -461,6 +462,8 @@
     } else if (window.getComputedStyle(host).position === 'static') {
       host.style.position = 'relative';
     }
+    // 弹窗/顶层浮层内一律不挂按钮（不依赖弹窗文案、类名或内容）
+    if (isInPopupOverlay(img) || isInPopupOverlay(host)) return;
     attachButton(host, function () { return resolveDownloadUrl(img.currentSrc || img.src); });
   }
 
@@ -468,10 +471,97 @@
     if (!el || !el.hasAttribute('data-image-context')) return;
     const bgUrl = getBackgroundImageUrl(el);
     if (!bgUrl || !isLikelyGeneratedUrl(bgUrl) || !isLargeEnough(el)) return;
+    if (isInPopupOverlay(el)) return;
     attachButton(el, function () { return resolveDownloadUrl(bgUrl); });
   }
 
+  // ===== 通用弹窗/顶层浮层识别 =====
+  // 不依赖弹窗文案、CSS 类名或内部图片内容，只依据结构特征：
+  //   1) 脱离普通文档流（fixed/absolute）且建立高于会话内容的层级（z-index >= 1）
+  //   2) 尺寸足以覆盖内容区域（排除 tooltip / 小菜单 / 按钮浮层）
+  //   3) 命中测试证明它确实压在会话内容之上（与底层内容重叠处 elementFromPoint 命中该浮层子树）
+  function getStyle(el) {
+    try { return window.getComputedStyle(el); } catch (e) { return null; }
+  }
+
+  function isPositionedLayer(cs) {
+    return !!cs && (cs.position === 'fixed' || cs.position === 'absolute') &&
+      (parseInt(cs.zIndex, 10) || 0) >= 1;
+  }
+
+  let cachedAnchors = null;
+  function getSessionAnchors() {
+    if (cachedAnchors) return cachedAnchors;
+    const out = [];
+    const imgs = document.querySelectorAll('img');
+    for (let i = 0; i < imgs.length && out.length < 8; i++) {
+      const img = imgs[i];
+      const r = img.getBoundingClientRect();
+      if (r.width < 100 || r.height < 100) continue;
+      let node = img.parentElement, inLayer = false;
+      for (let d = 0; d < 10 && node && node !== document.body; d++) {
+        const cs = getStyle(node);
+        if (isPositionedLayer(cs) && cs.pointerEvents !== 'none' &&
+            cs.visibility !== 'hidden' && cs.opacity !== '0') {
+          inLayer = true;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (!inLayer) out.push(img);
+    }
+    cachedAnchors = out;
+    return out;
+  }
+
+  function coversSessionContent(layer, rect) {
+    if (typeof document.elementFromPoint !== 'function') return false;
+    const anchors = getSessionAnchors();
+    for (let i = 0; i < anchors.length; i++) {
+      const ar = anchors[i].getBoundingClientRect();
+      const x1 = Math.max(rect.left, ar.left);
+      const y1 = Math.max(rect.top, ar.top);
+      const x2 = Math.min(rect.right, ar.right);
+      const y2 = Math.min(rect.bottom, ar.bottom);
+      if (x2 - x1 < 40 || y2 - y1 < 30) continue;
+      const pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.75]];
+      for (let j = 0; j < pts.length; j++) {
+        const x = x1 + (x2 - x1) * pts[j][0];
+        const y = y1 + (y2 - y1) * pts[j][1];
+        const hit = document.elementFromPoint(x, y);
+        if (hit && (hit === layer || layer.contains(hit))) return true;
+      }
+    }
+    return false;
+  }
+
+  function isInPopupOverlay(el) {
+    let node = el;
+    for (let d = 0; d < 16 && node && node !== document.body; d++) {
+      const cs = getStyle(node);
+      if (isPositionedLayer(cs) && cs.pointerEvents !== 'none' &&
+          cs.visibility !== 'hidden' && cs.opacity !== '0') {
+        const r = node.getBoundingClientRect();
+        if (r.width >= 160 && r.height >= 100 && coversSessionContent(node, r)) return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function removeButtonsInPopups() {
+    const btns = document.querySelectorAll('.qwen-clean-dl-btn');
+    for (let i = 0; i < btns.length; i++) {
+      const btn = btns[i];
+      if (btn.parentElement && isInPopupOverlay(btn.parentElement)) {
+        btn.remove();
+      }
+    }
+  }
+
   function scan() {
+    cachedAnchors = null;
+    removeButtonsInPopups();
     document.querySelectorAll('img').forEach(processImage);
     document.querySelectorAll('[data-image-context]').forEach(processBackground);
     renderHud();
