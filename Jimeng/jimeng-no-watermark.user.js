@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         即梦AI 原图下载（油猴版）
 // @namespace    https://github.com/LatteGuy80/Clean-Download
-// @version      0.4.1
+// @version      0.4.2
 // @description  仅在即梦AI画布页（/ai-tool/ai-canvas/*）生效：识别不带 _mark 水印模板的原始尺寸干净图（aigc_resize:0:0.image），通过画布节点+resourceId 映射并在独立固定浮层注入「下载 PNG」按钮（避开 GPU 混合渲染导致节点 DOM 隐藏/卸载）；源图为 JPEG 时在浏览器端无损转存为 PNG
 // @author       Clean-Download
 // @match        https://jimeng.jianying.com/ai-tool/ai-canvas*
@@ -1198,5 +1198,5 @@
   } else {
     safe(init);
   }
-  log('脚本已启动 v0.4.1，仅画布页生效，浮层按钮跟随画布节点并无损转存 PNG');
+  log('脚本已启动 v0.4.2，仅画布页生效，浮层按钮跟随画布节点并无损转存 PNG');
 })();
